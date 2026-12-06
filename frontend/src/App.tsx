@@ -10,8 +10,9 @@ import DirectorDesk from "./components/DirectorDesk";
 import Rundown from "./components/Rundown";
 import FactsPanel from "./components/FactsPanel";
 import Handover from "./components/Handover";
+import HotlineDesk from "./components/HotlineDesk";
 
-type Tab = "rundown" | "producer" | "reporter" | "host" | "director" | "facts" | "handover";
+type Tab = "rundown" | "producer" | "reporter" | "host" | "director" | "facts" | "handover" | "hotline";
 
 interface Toast {
   id: number;
@@ -20,10 +21,12 @@ interface Toast {
 }
 
 const ROLE_TABS: Record<string, Tab[]> = {
-  producer: ["producer", "reporter", "host", "director"],
+  producer: ["producer", "hotline", "reporter", "host", "director"],
   reporter: ["reporter"],
-  host: ["host"],
-  director: ["director"],
+  host: ["host", "hotline"],
+  director: ["director", "hotline"],
+  operator: ["hotline"],
+  safety: ["hotline"],
 };
 
 const TAB_LABEL: Record<Tab, string> = {
@@ -34,6 +37,7 @@ const TAB_LABEL: Record<Tab, string> = {
   director: "导播控制",
   facts: "播出记录",
   handover: "交班待办",
+  hotline: "热线安全播出",
 };
 
 export default function App() {
@@ -187,6 +191,7 @@ export default function App() {
         {tab === "reporter" && <ReporterDesk state={state} run={run} />}
         {tab === "host" && <HostDesk state={state} run={run} />}
         {tab === "director" && <DirectorDesk state={state} run={run} />}
+        {tab === "hotline" && <HotlineDesk state={state} run={run} />}
         {tab === "facts" && <FactsPanel state={state} />}
         {tab === "handover" && <Handover state={state} run={run} />}
       </main>

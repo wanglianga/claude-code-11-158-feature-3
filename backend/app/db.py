@@ -11,6 +11,13 @@ HARD_POINT_SEC = 12 * 3600 + 12 * 60  # 12:12:00
 CLOCK_BASE_SEC = 12 * 3600 + 4 * 60  # 12:04:00, 8 minutes before the hard point
 TZ_DATE = "2026-12-06"
 
+# 热线安全延时（秒）：来电支路先经观察窗，主持人返听与听众支路都只取观察通过后的内容
+HOTLINE_DELAY_SEC = 10
+# 热线演示时钟起点（热线自己的服务端秒轴，从 0 开始计秒）
+HOTLINE_BASE_SEC = 0
+# 预先批准、用于填补空缺的台号文案（不是静音、不是隐藏内容）
+STATION_FILLER_TEXT = "【台号填充】本台新闻热线 AM/FM 新闻频率（预先批准台号）"
+
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -18,7 +25,8 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('producer','reporter','host','director')),
+  role TEXT NOT NULL CHECK (role IN
+    ('producer','reporter','host','director','operator','safety')),
   title TEXT NOT NULL,
   token TEXT NOT NULL UNIQUE
 );
@@ -37,7 +45,15 @@ CREATE TABLE IF NOT EXISTS programs (
   override_requested INTEGER NOT NULL DEFAULT 0,
   override_reason TEXT,
   override_by TEXT,
-  override_at_sec REAL
+  override_at_sec REAL,
+  hotline_clock_sec REAL NOT NULL DEFAULT 0,
+  hotline_running INTEGER NOT NULL DEFAULT 0,
+  hotline_real_ms INTEGER NOT NULL DEFAULT 0,
+  safety_online INTEGER NOT NULL DEFAULT 1,
+  safety_resume_call_id TEXT,
+  safety_resume_confirmed INTEGER NOT NULL DEFAULT 0,
+  safety_hold INTEGER NOT NULL DEFAULT 0,
+  hotline_ended INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS segments (
@@ -143,6 +159,70 @@ CREATE TABLE IF NOT EXISTS approvals (
   items_json TEXT NOT NULL,
   note TEXT
 );
+
+-- 热线接线登记：公开称呼/话题对主持可见，真实联系方式仅接线岗（序列化层过滤）
+CREATE TABLE IF NOT EXISTS hotline_calls (
+  id TEXT PRIMARY KEY,
+  call_no TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  topic TEXT NOT NULL DEFAULT '',
+  contact_real TEXT NOT NULL DEFAULT '',
+  consent INTEGER NOT NULL DEFAULT 0,
+  consent_at_sec REAL,
+  consent_withdrawn INTEGER NOT NULL DEFAULT 0,
+  withdrawn_at_sec REAL,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued','connected','disconnected','rejected','ended')),
+  registered_by TEXT NOT NULL,
+  registered_at_sec REAL NOT NULL,
+  connected_at_sec REAL,
+  disconnected_at_sec REAL,
+  end_reason TEXT,
+  note TEXT
+);
+
+-- 一秒文本片段：带来源、通话号与生成时刻，代替音频
+CREATE TABLE IF NOT EXISTS hotline_segments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  call_id TEXT REFERENCES hotline_calls(id),
+  call_no TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('caller','host','filler')),
+  origin_sec INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  -- 观察/切除（只对来电片段有意义）
+  flagged INTEGER NOT NULL DEFAULT 0,
+  flagged_at_sec REAL,
+  flagged_by TEXT,
+  cut INTEGER NOT NULL DEFAULT 0,
+  cut_at_sec REAL,
+  -- 观察窗到期（origin+DELAY）后由管线落定
+  released_sec INTEGER,
+  disposition TEXT NOT NULL DEFAULT 'pending'
+    CHECK (disposition IN
+      ('pending','aired','cut','exposed','dropped','filler','host_live')),
+  exposed_at_sec REAL,
+  exposure_handled INTEGER NOT NULL DEFAULT 0,
+  resolved_at_sec REAL,
+  note TEXT
+);
+-- 同一通话每秒至多一条来电/主持文本；台号填充可能同秒补多条，不纳入唯一约束
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_caller_per_sec
+  ON hotline_segments(call_no, source, origin_sec) WHERE source IN ('caller','host');
+CREATE INDEX IF NOT EXISTS idx_hotseg_origin ON hotline_segments(origin_sec);
+CREATE INDEX IF NOT EXISTS idx_hotseg_disp ON hotline_segments(disposition);
+
+-- 安全员/接线/导播在热线上的每一次操作留痕
+CREATE TABLE IF NOT EXISTS hotline_actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_sec REAL NOT NULL,
+  actor_id TEXT,
+  actor_name TEXT,
+  type TEXT NOT NULL,
+  call_id TEXT,
+  segment_id INTEGER,
+  message TEXT NOT NULL,
+  detail_json TEXT
+);
 """
 
 
@@ -190,6 +270,28 @@ def set_clock(conn: sqlite3.Connection, sec: float, running: bool):
     )
 
 
+def hotline_now(conn: sqlite3.Connection) -> tuple[float, bool]:
+    """Hotline's own advanceable server clock (seconds since the hotline opened)."""
+    row = conn.execute(
+        "SELECT hotline_clock_sec, hotline_running, hotline_real_ms FROM programs WHERE id=?",
+        (PROGRAM_ID,),
+    ).fetchone()
+    if not row:
+        raise RuntimeError("program not initialized")
+    if row["hotline_running"]:
+        now = row["hotline_clock_sec"] + (time.time() - row["hotline_real_ms"] / 1000.0)
+    else:
+        now = row["hotline_clock_sec"]
+    return float(now), bool(row["hotline_running"])
+
+
+def set_hotline_clock(conn: sqlite3.Connection, sec: float, running: bool):
+    conn.execute(
+        "UPDATE programs SET hotline_clock_sec=?, hotline_running=?, hotline_real_ms=? WHERE id=?",
+        (float(sec), 1 if running else 0, int(time.time() * 1000), PROGRAM_ID),
+    )
+
+
 def bump_version(conn: sqlite3.Connection):
     conn.execute("UPDATE programs SET state_version=state_version+1 WHERE id=?", (PROGRAM_ID,))
 
@@ -219,6 +321,14 @@ USERS = [
     ("host-1", "林岚", "host", "主持人", "host-token"),
     ("dir-1", "赵野", "director", "导播", "dir1-token"),
     ("dir-2", "韩松", "director", "导播", "dir2-token"),
+    ("op-1", "周禾", "operator", "热线接线员", "op1-token"),
+    ("safe-1", "高岩", "safety", "安全播出员", "safe1-token"),
+]
+
+# 仅在迁移旧库时补建热线账号（新库走完整种子）
+HOTLINE_USERS = [
+    ("op-1", "周禾", "operator", "热线接线员", "op1-token"),
+    ("safe-1", "高岩", "safety", "安全播出员", "safe1-token"),
 ]
 
 
@@ -334,10 +444,60 @@ ACTUALS = {
 }
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Upgrade a database created before the hotline feature, preserving all rows."""
+    prog_cols = {r["name"] for r in conn.execute("PRAGMA table_info(programs)").fetchall()}
+    added = [
+        ("hotline_clock_sec", "REAL NOT NULL DEFAULT 0"),
+        ("hotline_running", "INTEGER NOT NULL DEFAULT 0"),
+        ("hotline_real_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("safety_online", "INTEGER NOT NULL DEFAULT 1"),
+        ("safety_resume_call_id", "TEXT"),
+        ("safety_resume_confirmed", "INTEGER NOT NULL DEFAULT 0"),
+        ("safety_hold", "INTEGER NOT NULL DEFAULT 0"),
+        ("hotline_ended", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for name, decl in added:
+        if name not in prog_cols:
+            conn.execute(f"ALTER TABLE programs ADD COLUMN {name} {decl}")
+
+    user_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+    ).fetchone()
+    needs_rebuild = not user_sql or "operator" not in (user_sql[0] or "")
+    if needs_rebuild:
+        # SQLite cannot ALTER a CHECK constraint; rebuild the table and keep every user.
+        fk_was_on = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("ALTER TABLE users RENAME TO users_legacy")
+        conn.execute(
+            "CREATE TABLE users ("
+            "id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN "
+            "('producer','reporter','host','director','operator','safety')), "
+            "title TEXT NOT NULL, token TEXT NOT NULL UNIQUE)"
+        )
+        conn.execute("INSERT INTO users (id,name,role,title,token) "
+                     "SELECT id,name,role,title,token FROM users_legacy")
+        conn.execute("DROP TABLE users_legacy")
+        if fk_was_on:
+            conn.execute("PRAGMA foreign_keys=ON")
+
+    existing_tokens = {r["token"] for r in conn.execute("SELECT token FROM users").fetchall()}
+    has_program = conn.execute("SELECT COUNT(*) AS n FROM programs").fetchone()["n"] > 0
+    for uid, name, role, title, token in HOTLINE_USERS:
+        # 旧库迁移时补建热线账号；全新库由下方完整种子统一写入，避免唯一约束冲突
+        if has_program and token not in existing_tokens:
+            conn.execute(
+                "INSERT INTO users (id,name,role,title,token) VALUES (?,?,?,?,?)",
+                (uid, name, role, title, token),
+            )
+
+
 def init_db(path: str | None = None) -> None:
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         if conn.execute("SELECT COUNT(*) AS n FROM programs").fetchone()["n"]:
             return
         with write_tx(conn):

@@ -1,4 +1,4 @@
-export type Role = "producer" | "reporter" | "host" | "director";
+export type Role = "producer" | "reporter" | "host" | "director" | "operator" | "safety";
 
 export interface User {
   id: string;
@@ -214,4 +214,127 @@ export interface AppState {
   approvals: Approval[];
   recovery: Recovery;
   elapsed_live_sec: number | null;
+  hotline: HotlineState;
+}
+
+// ---------------------------------------------------------------- hotline
+export type CallStatus = "queued" | "connected" | "disconnected" | "rejected" | "ended";
+export type SegmentDisposition =
+  | "pending" | "aired" | "cut" | "exposed" | "dropped" | "filler" | "host_live";
+
+export interface HotlineCall {
+  id: string;
+  call_no: string;
+  display_name: string;
+  topic: string;
+  contact_real: string | null;
+  consent: number;
+  consent_at_sec: number | null;
+  consent_withdrawn: number;
+  withdrawn_at_sec: number | null;
+  status: CallStatus;
+  registered_by: string;
+  registered_at_sec: number;
+  connected_at_sec: number | null;
+  disconnected_at_sec: number | null;
+  end_reason: string | null;
+  note: string | null;
+}
+
+export interface HotlineSegment {
+  id: number;
+  call_id: string | null;
+  call_no: string;
+  source: "caller" | "host" | "filler";
+  origin_sec: number;
+  text: string;
+  flagged: number;
+  cut: number;
+  released_sec: number | null;
+  disposition: SegmentDisposition;
+  exposed_at_sec: number | null;
+  resolved_at_sec: number | null;
+  note: string | null;
+}
+
+export interface RawPathItem {
+  origin_sec: number;
+  call_no: string;
+  text: string;
+  disposition: SegmentDisposition;
+  flagged: boolean;
+  release_at_sec: number;
+}
+
+export interface ChannelItem {
+  at_sec: number;
+  call_no: string;
+  origin_sec: number;
+  text: string;
+  kind: "caller" | "host" | "filler";
+}
+
+export interface ReviewItem {
+  segment_id: number;
+  call_no: string;
+  origin_sec: number;
+  text: string;
+  flagged: boolean;
+  released_sec: number | null;
+  disposition: SegmentDisposition;
+  disposition_cn: string;
+  exposed_at_sec: number | null;
+}
+
+export interface HotlineReview {
+  delay_sec: number;
+  architecture: "split" | "whole";
+  architecture_note: string;
+  counts: Partial<Record<SegmentDisposition, number>>;
+  caller_total: number;
+  caller_aired: number;
+  caller_cut: number;
+  caller_exposed: number;
+  caller_not_played: number;
+  filler_played: number;
+  host_segments: number;
+  host_wait_sec: number;
+  program_delay_sec: number;
+  legal_host_content_lost_sec: number;
+  items: ReviewItem[];
+}
+
+export interface HotlineAction {
+  id: number;
+  at_sec: number;
+  actor_id: string | null;
+  actor_name: string | null;
+  type: string;
+  call_id: string | null;
+  segment_id: number | null;
+  message: string;
+  detail: unknown;
+}
+
+export interface HotlineState {
+  now_sec: number;
+  clock_running: boolean;
+  delay_sec: number;
+  architecture: "split" | "whole";
+  safety_online: boolean;
+  safety_hold: boolean;
+  hotline_ended: boolean;
+  safety_resume_call_id: string | null;
+  safety_resume_confirmed: boolean;
+  filler_text: string;
+  privileged: boolean;
+  connected_call_no: string | null;
+  connected_call_id: string | null;
+  calls: HotlineCall[];
+  buffered: HotlineSegment[];
+  raw_path: RawPathItem[];
+  monitor_path: ChannelItem[];
+  audience_path: ChannelItem[];
+  review: HotlineReview;
+  actions: HotlineAction[];
 }

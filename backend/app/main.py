@@ -16,9 +16,12 @@ from .db import (
     HARD_POINT_SEC, PROGRAM_ID, add_todo, bump_version, clock_now, connect, init_db,
     log_event, set_clock, write_tx,
 )
+from . import hotline
 from .models import (
-    ApproveIn, AudioIn, ClockAdvanceIn, ClockPauseIn, ManualPlanIn, OutlineIn, OverrideIn, ReorderIn,
-    ReturnIn, ScriptIn, StartIn, StopIn, TodoIn, current_user, require, ROLE_LABEL,
+    ApproveIn, AudioIn, CallerTextIn, CallIdIn, CallRegisterIn, ClockAdvanceIn, ClockPauseIn,
+    ConsentIn, DisconnectIn, FlagIn, HoldReleaseIn, HostTextIn, HotlineAdvanceIn, ManualPlanIn,
+    OutlineIn, OverrideIn, ReorderIn, ReturnIn, SafetyResumeIn, ScriptIn, StartIn, StopIn, TodoIn,
+    current_user, require, ROLE_LABEL,
 )
 from .recovery import build_recovery, compress_points, fmt, fmt_mmss, points_of
 from .serialize import (
@@ -114,6 +117,9 @@ def create_app() -> FastAPI:
         return out
 
     def state_payload(conn, user) -> dict:
+        # 热线时钟走动时按真实时间懒推进，落定到期观察窗；暂停/无新秒时为只读，不开写事务。
+        # 网页刷新/重启不影响服务端时间（基准在库内）。
+        hotline.sync_clock(conn)
         p = program_state(conn)
         segments = load_segments(conn)
         current = current_airing(conn)
@@ -165,6 +171,7 @@ def create_app() -> FastAPI:
             "approvals": list_approvals(conn),
             "recovery": rec,
             "elapsed_live_sec": (p["now_sec"] - cur_start) if cur_start else None,
+            "hotline": hotline.hotline_state(conn, user),
         }
 
     def refresh_auto_todos(conn, now: float, actor):
@@ -963,6 +970,187 @@ def create_app() -> FastAPI:
 
         return StreamingResponse(iter([TONE_WAV]), media_type="audio/wav",
                                  headers={"Content-Disposition": f'inline; filename="{sid}.wav"'})
+
+    # ---------------------------------------------------------------- hotline
+    @app.get("/api/hotline")
+    def hotline_view(user=Depends(current_user)):
+        c = connect()
+        try:
+            hotline.sync_clock(c)
+            return {"hotline": hotline.hotline_state(c, user)}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/clock/start")
+    def hotline_clock_start(user=Depends(require("director", "operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.start_hotline_clock(c, user)
+                bump_version(c)
+                return {"ok": True, "now_sec": hotline.hotline_now(c)[0]}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/clock/pause")
+    def hotline_clock_pause(user=Depends(require("director", "operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.pause_hotline_clock(c, user)
+                bump_version(c)
+                return {"ok": True, "now_sec": hotline.hotline_now(c)[0]}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/clock/advance")
+    def hotline_clock_advance(body: HotlineAdvanceIn, user=Depends(require("director", "operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                target = hotline.advance_hotline_clock(c, user, body.seconds)
+                bump_version(c)
+                return {"ok": True, "now_sec": target}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/end")
+    def hotline_end(user=Depends(require("director", "producer"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.end_hotline_program(c, user)
+                bump_version(c)
+                return {"ok": True, "hotline": hotline.hotline_state(c, user)["review"]}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/calls")
+    def hotline_register(body: CallRegisterIn, user=Depends(require("operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                out = hotline.register_call(c, user, body.display_name.strip(),
+                                            body.topic.strip(), body.contact_real.strip())
+                bump_version(c)
+                return out
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/calls/consent")
+    def hotline_consent(body: ConsentIn, user=Depends(require("operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.set_consent(c, user, body.call_id, body.consent)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/calls/connect")
+    def hotline_connect(body: CallIdIn, user=Depends(require("operator"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.connect_call(c, user, body.call_id)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/calls/disconnect")
+    def hotline_disconnect(body: DisconnectIn,
+                           user=Depends(require("operator", "director", "safety"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.disconnect_call(c, user, body.call_id, body.reason)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/caller-text")
+    def hotline_caller_text(body: CallerTextIn, user=Depends(require("operator", "safety"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                out = hotline.add_caller_segment(c, user, body.call_id, body.text)
+                bump_version(c)
+                return out
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/host-text")
+    def hotline_host_text(body: HostTextIn, user=Depends(require("host", "director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                out = hotline.add_host_segment(c, user, body.text)
+                bump_version(c)
+                return out
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/flag")
+    def hotline_flag(body: FlagIn, user=Depends(require("safety"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                out = hotline.flag_segment(c, user, body.segment_id, body.reason)
+                bump_version(c)
+                return out
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/safety/offline")
+    def hotline_safety_offline(user=Depends(require("safety", "director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.set_safety_offline(c, user)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/safety/online")
+    def hotline_safety_online(body: SafetyResumeIn, user=Depends(require("safety"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.set_safety_online(c, user, body.call_id,
+                                          body.confirm_same_call, body.confirm_consent)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/hotline/hold/release")
+    def hotline_hold_release(body: HoldReleaseIn,
+                             user=Depends(require("safety", "producer", "director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                hotline.sync_clock(c)
+                hotline.release_hold(c, user, body.note)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
 
     # ---------------------------------------------------------------- static
     static_dir = os.path.join(os.path.dirname(__file__), "..", "static")

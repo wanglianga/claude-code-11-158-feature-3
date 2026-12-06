@@ -273,8 +273,181 @@ def scenario_late_show_unrecoverable():
         s.stop()
 
 
+def _hl_state(s, token="safe1-token"):
+    return s.call("GET", "/api/state", token)[1]["hotline"]
+
+
+def _hl_register(s, name, topic, contact="13900001111"):
+    code, r = s.call("POST", "/api/hotline/calls", "op1-token",
+                     {"display_name": name, "topic": topic, "contact_real": contact})
+    assert code == 200, r
+    return r["call_id"], r["call_no"]
+
+
+def _hl_consent_connect(s, cid):
+    assert s.call("POST", "/api/hotline/calls/consent", "op1-token",
+                  {"call_id": cid, "consent": True})[0] == 200
+    assert s.call("POST", "/api/hotline/calls/connect", "op1-token",
+                  {"call_id": cid})[0] == 200
+
+
+def scenario_hotline_sample_and_guards():
+    print("\n== 场景 D：热线分路延时样例时间线 + 同意/单通/角色门禁")
+    s = Server(8114).start()
+    try:
+        cid, no = _hl_register(s, "听友老王", "高温作业")
+        check("未同意不能接入（防误接）",
+              s.call("POST", "/api/hotline/calls/connect", "op1-token", {"call_id": cid})[0] == 403)
+        _hl_consent_connect(s, cid)
+
+        code, rp = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid, "text": "P：我身份证号 110…（隐私）"})
+        check("t0 录入隐私来电 P，进入 10 秒观察", code == 200 and rp["release_at_sec"] == 10)
+        check("主持 t0 发言即时上听众支路",
+              s.call("POST", "/api/hotline/host-text", "host-token",
+                     {"text": "合法介绍：欢迎这位听友"})[0] == 200)
+        s.call("POST", "/api/hotline/clock/pause", "dir1-token", {})
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 5})
+        check("t5 释放前标记即阻断",
+              s.call("POST", "/api/hotline/flag", "safe1-token",
+                     {"segment_id": rp["segment_id"], "reason": "含身份证号"})[1]["result"]
+              == "cut_before_release")
+        check("重复标记幂等不报错",
+              s.call("POST", "/api/hotline/flag", "safe1-token",
+                     {"segment_id": rp["segment_id"], "reason": "再标一次"})[0] == 200)
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 5})  # now 10
+        st = _hl_state(s)
+        aud = [(x["at_sec"], x["kind"], x["text"]) for x in st["audience_path"]]
+        check("t10 听众听到主持介绍（保留同秒合法主持内容）",
+              (0, "host", "合法介绍：欢迎这位听友") in aud)
+        check("t10 隐私秒被替换为预批准台号填充",
+              any(k == "filler" and t == st["filler_text"] for _, k, t in aud))
+        check("隐私原文从未进入任何一路播出",
+              all("身份证" not in t for _, _, t in aud) and st["monitor_path"] == [])
+        check("复盘：切除 1、放行 0、合法主持内容损失 0",
+              st["review"]["caller_cut"] == 1 and st["review"]["caller_aired"] == 0
+              and st["review"]["legal_host_content_lost_sec"] == 0)
+
+        cid2, _ = _hl_register(s, "听友老李", "路况")
+        assert s.call("POST", "/api/hotline/calls/consent", "op1-token",
+                      {"call_id": cid2, "consent": True})[0] == 200
+        check("同一时刻只能接通一通（已同意的第二通仍被拒）",
+              s.call("POST", "/api/hotline/calls/connect", "op1-token",
+                     {"call_id": cid2})[0] == 409)
+        cid3, _ = _hl_register(s, "未同意听众", "投诉")
+        check("接线员误接未同意人被拒",
+              s.call("POST", "/api/hotline/calls/connect", "op1-token",
+                     {"call_id": cid3})[0] == 403)
+
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 10})  # now 20
+        code, rq = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid, "text": "Q：建议多设饮水点（正常）"})
+        check("正常来电 Q 在 t20 产生", code == 200 and rq["origin_sec"] == 20)
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 5})  # now 25
+        check("t25 主持仍听不到 t20 的 Q（10 秒观察窗）", _hl_state(s)["monitor_path"] == [])
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 5})  # now 30
+        st = _hl_state(s)
+        check("主持 t30 才听到 t20 的 Q",
+              [(x["at_sec"], x["origin_sec"]) for x in st["monitor_path"]] == [(30, 20)])
+        check("复盘量化：主持等待 10s、节目来电延时 10s、台号填充 1 次",
+              st["review"]["host_wait_sec"] == 10 and st["review"]["program_delay_sec"] == 10
+              and st["review"]["filler_played"] == 1)
+
+        host_view = _hl_state(s, "host-token")
+        op_view = _hl_state(s, "op1-token")
+        check("主持看不到来电原路（无法偷听转述）", host_view["raw_path"] == [])
+        check("主持看不到真实联系方式", all(c["contact_real"] is None for c in host_view["calls"]))
+        check("接线岗可见真实联系方式", op_view["calls"][0]["contact_real"] == "13900001111")
+    finally:
+        s.stop()
+
+
+def scenario_hotline_exposure_and_end():
+    print("\n== 场景 E：迟发现暴露、安全员离线默认阻断、断开/结束冲缓冲与复盘去向")
+    s = Server(8115).start()
+    try:
+        s.call("POST", "/api/hotline/clock/pause", "dir1-token", {})
+        cid, no = _hl_register(s, "听友老赵", "社保")
+        _hl_consent_connect(s, cid)
+        code, rx = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid, "text": "X：迟发现的隐私"})
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 10})  # now10 已播
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 2})   # now12 才发现
+        code, flag = s.call("POST", "/api/hotline/flag", "safe1-token",
+                            {"segment_id": rx["segment_id"], "reason": "第12秒才发现"})
+        check("第12秒迟发现：如实记 exposed，不伪造撤回",
+              code == 200 and flag["result"] == "exposed_late" and flag["released_sec"] == 10)
+        st = _hl_state(s)
+        check("立即安全冻结并停后续", st["safety_hold"] is True
+              and s.call("POST", "/api/hotline/caller-text", "op1-token",
+                         {"call_id": cid, "text": "冻结期内容"})[0] == 409)
+        check("编辑处置后解除冻结",
+              s.call("POST", "/api/hotline/hold/release", "safe1-token",
+                     {"note": "已剪辑存档并播报案情"})[0] == 200)
+
+        check("安全员置离线", s.call("POST", "/api/hotline/safety/offline", "safe1-token", {})[0] == 200)
+        code, ry = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid, "text": "Y：无人观察期内容"})
+        check("离线期录入即默认拒绝标记", code == 200 and ry["blocked_offline"] is True)
+        check("恢复缺双确认被拒",
+              s.call("POST", "/api/hotline/safety/online", "safe1-token",
+                     {"call_id": cid, "confirm_same_call": True,
+                      "confirm_consent": False})[0] == 422)
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 10})
+        st = _hl_state(s)
+        check("离线期内容未冒称正常播出（cut + 台号）",
+              any(it["text"].startswith("Y") and it["disposition"] == "cut"
+                  for it in st["review"]["items"])
+              and any(x["kind"] == "filler" for x in st["audience_path"]))
+        check("双确认后恢复观察",
+              s.call("POST", "/api/hotline/safety/online", "safe1-token",
+                     {"call_id": cid, "confirm_same_call": True,
+                      "confirm_consent": True})[0] == 200)
+        code, rz = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid, "text": "Z：恢复观察后正常"})
+        check("恢复后新内容不再默认阻断", code == 200 and rz["blocked_offline"] is False)
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 10})
+        st = _hl_state(s)
+        check("恢复后内容正常放行",
+              any(x["kind"] == "caller" and x["text"].startswith("Z") for x in st["audience_path"]))
+
+        # 切换通话：旧通话断开，未播缓冲冲掉
+        assert s.call("POST", "/api/hotline/calls/disconnect", "op1-token",
+                      {"call_id": cid, "reason": "老赵挂断"})[0] == 200
+        cid2, no2 = _hl_register(s, "听友小钱", "公交")
+        _hl_consent_connect(s, cid2)
+        code, rw = s.call("POST", "/api/hotline/caller-text", "op1-token",
+                          {"call_id": cid2, "text": "W：还没播就断线"})
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 3})
+        s.call("POST", "/api/hotline/calls/disconnect", "op1-token",
+               {"call_id": cid2, "reason": "信号中断"})
+        s.call("POST", "/api/hotline/clock/advance", "dir1-token", {"seconds": 20})
+        st = _hl_state(s)
+        w_item = next(it for it in st["review"]["items"] if it["text"].startswith("W"))
+        check("断线时未播缓冲如实记 dropped，不冒称播出",
+              w_item["disposition"] == "dropped"
+              and all(x["text"] != w_item["text"] for x in st["audience_path"]))
+        check("已断开通话不能再次接入",
+              s.call("POST", "/api/hotline/calls/connect", "op1-token",
+                     {"call_id": cid2})[0] == 409)
+
+        code, review = s.call("POST", "/api/hotline/end", "dir1-token", {})
+        check("节目结束返回复盘", code == 200)
+        st = _hl_state(s)
+        check("节目结束标记置位且无遗留 pending",
+              st["hotline_ended"] is True
+              and all(it["disposition"] != "pending" for it in st["review"]["items"]))
+        check("每条原文都有明确去向（未播/已播/切除/暴露），而非笼统已删除",
+              all(it["disposition_cn"] for it in st["review"]["items"])
+              and {it["disposition"] for it in st["review"]["items"]}
+              <= {"aired", "cut", "exposed", "dropped"})
+    finally:
+        s.stop()
+
+
 def main():
-    for fn in (scenario_compress_and_live, scenario_withdraw, scenario_late_show_unrecoverable):
+    for fn in (scenario_compress_and_live, scenario_withdraw, scenario_late_show_unrecoverable,
+               scenario_hotline_sample_and_guards, scenario_hotline_exposure_and_end):
         fn()
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 0 if FAIL == 0 else 1

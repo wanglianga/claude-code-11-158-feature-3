@@ -14,6 +14,8 @@ ROLE_LABEL = {
     "reporter": "记者",
     "host": "主持人",
     "director": "导播",
+    "operator": "热线接线员",
+    "safety": "安全播出员",
 }
 
 
@@ -123,3 +125,52 @@ class ClockPauseIn(BaseModel):
 class ClockAdvanceIn(BaseModel):
     seconds: int = Field(ge=1, le=900)
     note: str | None = None
+
+
+# ---------------------------------------------------------------- hotline
+class CallRegisterIn(BaseModel):
+    display_name: str = Field(min_length=1, max_length=60)
+    topic: str = Field(default="", max_length=200)
+    contact_real: str = Field(default="", max_length=200)
+
+
+class CallIdIn(BaseModel):
+    call_id: str
+
+
+class ConsentIn(BaseModel):
+    call_id: str
+    consent: bool
+
+
+class DisconnectIn(BaseModel):
+    call_id: str | None = None
+    reason: str = Field(default="通话结束", max_length=200)
+
+
+class CallerTextIn(BaseModel):
+    call_id: str | None = None
+    text: str = Field(min_length=1, max_length=500)
+
+
+class HostTextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+
+
+class FlagIn(BaseModel):
+    segment_id: int
+    reason: str = Field(default="含隐私，安全员标记切除", max_length=200)
+
+
+class SafetyResumeIn(BaseModel):
+    call_id: str
+    confirm_same_call: bool
+    confirm_consent: bool
+
+
+class HoldReleaseIn(BaseModel):
+    note: str = Field(min_length=1, max_length=300)
+
+
+class HotlineAdvanceIn(BaseModel):
+    seconds: int = Field(ge=1, le=600)
